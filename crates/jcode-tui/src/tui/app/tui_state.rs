@@ -178,7 +178,38 @@ impl App {
                 return jcode_provider_core::reasoning::openai_model_efforts(&key, Some(levels));
             }
         }
+        // Named OpenAI-compatible profiles use an arbitrary display name, so
+        // family detection from the provider label alone cannot tell that a
+        // prefixed model (for example `gyz/gpt-6.3-astra`) is GPT-family.
+        // Use the selected route's transport, which does identify the runtime
+        // (`openai-compatible:<profile>`), before falling back to the label.
+        if let Some(api_method) = self
+            .remote_selected_route_api_method(provider_name.as_deref(), provider_model.as_deref())
+        {
+            let efforts = inferred_reasoning_efforts(Some(api_method), provider_model.as_deref());
+            if !efforts.is_empty() {
+                return efforts;
+            }
+        }
         inferred_reasoning_efforts(provider_name.as_deref(), provider_model.as_deref())
+    }
+
+    fn remote_selected_route_api_method(
+        &self,
+        provider_name: Option<&str>,
+        model: Option<&str>,
+    ) -> Option<&str> {
+        let provider_name = provider_name?.trim();
+        let model = model?.trim();
+        if provider_name.is_empty() || model.is_empty() {
+            return None;
+        }
+        self.remote_model_options
+            .iter()
+            .find(|route| {
+                route.model == model && route.provider.eq_ignore_ascii_case(provider_name)
+            })
+            .map(|route| route.api_method.as_str())
     }
 
     /// Best-known current reasoning effort for the remote session. Falls back

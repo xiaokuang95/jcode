@@ -257,6 +257,7 @@ pub fn inferred_reasoning_efforts(
 ) -> Vec<&'static str> {
     let provider = provider_name.unwrap_or_default().to_ascii_lowercase();
     let model = model_name.unwrap_or_default().to_ascii_lowercase();
+    let bare_model = model.rsplit([':', '/']).next().unwrap_or(model.as_str());
 
     if provider.contains("antigravity") {
         return inferred_antigravity_efforts(&model);
@@ -270,15 +271,15 @@ pub fn inferred_reasoning_efforts(
         return DEEPSEEK_SELECTABLE_EFFORTS.to_vec();
     }
 
-    if provider.contains("z.ai") || provider == "zai" || model.starts_with("glm-") {
+    if provider.contains("z.ai") || provider == "zai" || bare_model.starts_with("glm-") {
         return OPENAI_SELECTABLE_EFFORTS.to_vec();
     }
 
-    let is_openai_model = model.starts_with("gpt-")
-        || model.starts_with("o1")
-        || model.starts_with("o3")
-        || model.starts_with("o4")
-        || model.starts_with("o5");
+    let is_openai_model = bare_model.starts_with("gpt-")
+        || bare_model.starts_with("o1")
+        || bare_model.starts_with("o3")
+        || bare_model.starts_with("o4")
+        || bare_model.starts_with("o5");
     if provider.contains("openai-compatible") {
         return if is_openai_model {
             OPENAI_SELECTABLE_EFFORTS.to_vec()
@@ -289,9 +290,9 @@ pub fn inferred_reasoning_efforts(
 
     let is_anthropic = provider.contains("anthropic")
         || provider.contains("claude")
-        || model.starts_with("claude-");
+        || bare_model.starts_with("claude-");
     if is_anthropic {
-        return anthropic_selectable_efforts(&model);
+        return anthropic_selectable_efforts(bare_model);
     }
 
     let is_openai = provider.contains("openai") || provider.contains("codex") || is_openai_model;
@@ -368,6 +369,28 @@ mod tests {
         assert_eq!(
             inferred_reasoning_efforts(Some("openai-compatible:zai"), Some("glm-5.3-flash")),
             OPENAI_SELECTABLE_EFFORTS
+        );
+    }
+
+    #[test]
+    fn prefixed_gateway_models_inherit_family_ladders() {
+        assert_eq!(
+            inferred_reasoning_efforts(
+                Some("openai-compatible:magpie"),
+                Some("gyz/gpt-6.3-astra")
+            ),
+            OPENAI_SELECTABLE_EFFORTS,
+            "gateway model prefixes must not hide the OpenAI family"
+        );
+        assert_eq!(
+            inferred_reasoning_efforts(Some("magpie"), Some("opencodego/claude-sonnet-4-6")),
+            vec!["none", "low", "medium", "high", "max", "swarm"],
+            "gateway model prefixes must not hide the Claude family"
+        );
+        assert_eq!(
+            inferred_reasoning_efforts(Some("magpie"), Some("zai-org/glm-5.3")),
+            OPENAI_SELECTABLE_EFFORTS,
+            "prefixed GLM models keep the OpenAI-compatible effort ladder"
         );
     }
 

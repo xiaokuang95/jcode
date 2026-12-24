@@ -383,3 +383,27 @@ fn antigravity_remote_effort_helpers_and_event_sync_sibling_model() {
         assert_eq!(app.remote_reasoning_effort_hint(), None);
     });
 }
+
+#[test]
+fn remote_efforts_follow_selected_compatible_route_for_prefixed_models() {
+    with_ssh_remote_test_home(|| {
+        let mut app = App::new_for_remote(None);
+        app.remote_provider_name = Some("magpie".to_string());
+        app.remote_provider_model = Some("gyz/gpt-6.3-astra".to_string());
+        app.remote_model_options = vec![crate::provider::ModelRoute {
+            model: "gyz/gpt-6.3-astra".to_string(),
+            provider: "magpie".to_string(),
+            api_method: "openai-compatible:magpie".to_string(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
+            usage: None,
+        }];
+
+        assert_eq!(
+            app.remote_available_efforts(),
+            jcode_provider_core::OPENAI_SELECTABLE_EFFORTS,
+            "route api_method must identify custom compatible profiles"
+        );
+    });
+}
