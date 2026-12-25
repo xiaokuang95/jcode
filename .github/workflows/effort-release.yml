@@ -1,0 +1,167 @@
+name: Effort fork release
+
+on:
+  push:
+    tags: ['effort-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: effort-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'xiaokuang95/jcode' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tag and branch ancestry
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF_NAME =~ ^effort-v[0-9A-Za-z][0-9A-Za-z._+-]*$ ]] || exit 1
+          commit=$(git rev-parse --verify "$GITHUB_REF^{commit}")
+          test "$commit" = "$(git rev-parse --verify "$GITHUB_SHA^{commit}")"
+          git merge-base --is-ancestor "$commit" refs/remotes/origin/fix/reasoning-effort-master
+          git cat-file -e "$commit:docs/effort-release.md"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Cross-compile on Apple Silicon like the upstream release job.
+          - os: macos-15
+            target: x86_64-apple-darwin
+            archive: jcode-macos-x86_64.tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: jcode-macos-aarch64.tar.gz
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: jcode-linux-x86_64.tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: jcode-linux-aarch64.tar.gz
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            archive: jcode-windows-x86_64.zip
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_BUILD_RUSTC_WRAPPER: ''
+      CARGO_INCREMENTAL: '0'
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: ${{ matrix.archive }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - name: Check Intel executable support for the smoke test
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
+      - name: Configure MSVC for Windows
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libasound2-dev
+      - name: Build jcode with default features
+        shell: bash
+        env:
+          COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          rustup toolchain install stable --profile minimal --component rust-src --target "$TARGET" --no-self-update
+          # Cargo's release profile is independent of the upstream auto-update flag.
+          unset JCODE_RELEASE_BUILD
+          short=$(git rev-parse --short=7 HEAD)
+          export JCODE_BUILD_GIT_HASH="$short" JCODE_BUILD_GIT_TAG="$GITHUB_REF_NAME"
+          cargo build --release --locked -p jcode --bin jcode --target "$TARGET"
+          git diff --exit-code -- Cargo.lock
+      - name: Check binary identity and source-build update policy
+        shell: bash
+        env:
+          JCODE_CI: '1'
+          JCODE_NO_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          bin="target/$TARGET/release/jcode"
+          if [[ $RUNNER_OS == Windows ]]; then bin+=.exe; fi
+          if [[ $RUNNER_OS == macOS ]]; then
+            codesign --force --sign - --identifier com.xiaokuang95.jcode.effort "$bin"
+            codesign --verify "$bin"
+          fi
+          "$bin" --no-update --no-selfdev version --json |
+            jq -e --arg hash "$(git rev-parse --short=7 HEAD)" --arg tag "$GITHUB_REF_NAME" \
+              '.git_hash == $hash and .git_tag == $tag and .release_build == false'
+      - name: Package Unix executable
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "target/$TARGET/release" jcode
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -LiteralPath "target/$env:TARGET/release/jcode.exe" -DestinationPath $env:ARCHIVE
+      - uses: actions/upload-artifact@v6
+        with:
+          name: effort-${{ matrix.target }}
+          path: ${{ matrix.archive }}
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: [verify, build]
+    if: github.repository == 'xiaokuang95/jcode'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: effort-*
+          merge-multiple: true
+          path: dist
+      - name: Require all five single-file archives and generate checksums
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          archives=(jcode-{linux,macos}-{aarch64,x86_64}.tar.gz)
+          for archive in "${archives[@]}"; do
+            test "$(tar -tzf "$archive")" = jcode
+          done
+          test "$(unzip -Z1 jcode-windows-x86_64.zip)" = jcode.exe
+          sha256sum "${archives[@]}" jcode-windows-x86_64.zip > SHA256SUMS
+      - name: Publish the verified tag on the fork
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          current=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          test "$current" = "$COMMIT"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "Jcode reasoning effort fork: $GITHUB_REF_NAME" \
+            --notes "Unofficial fork build. [Installation and verification]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/effort-release.md)" \
+            jcode-{linux,macos}-{aarch64,x86_64}.tar.gz jcode-windows-x86_64.zip SHA256SUMS
