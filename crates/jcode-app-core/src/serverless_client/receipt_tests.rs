@@ -144,6 +144,8 @@ enum Disconnect {
     Legacy,
     DifferentTurn,
     UnknownOutcome,
+    TerminalConflict,
+    TerminalMismatch,
 }
 
 #[tokio::test]
@@ -155,6 +157,12 @@ async fn tracked_desktop_agent_records_each_post_and_blocks_after_losing_the_res
 #[tokio::test]
 async fn lost_stream_with_a_missing_result_checks_the_exact_tool_outcome_in_place() -> Result<()> {
     tracked_desktop_disconnect(Disconnect::UnknownOutcome).await
+}
+
+#[tokio::test]
+async fn streamed_terminal_conflict_requires_exact_evidence_before_showing_review() -> Result<()> {
+    tracked_desktop_disconnect(Disconnect::TerminalConflict).await?;
+    tracked_desktop_disconnect(Disconnect::TerminalMismatch).await
 }
 
 #[tokio::test]
@@ -190,34 +198,62 @@ async fn missing_result(
     turns: &[String],
     disconnect: Disconnect,
 ) -> Result<()> {
-    socket
-        .get_mut()
-        .write_all(
-            concat!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n",
-                "X-Jcode-Turn-Result: v1\r\nContent-Length: 9999\r\n\r\n",
-                "data: {\"type\":\"progress\",\"text\":\"partial\"}\n\n",
-            )
-            .as_bytes(),
+    if matches!(
+        disconnect,
+        Disconnect::TerminalConflict | Disconnect::TerminalMismatch
+    ) {
+        let end = json!({
+            "type":"end", "status":"409 Conflict",
+            "body":"turn execution or persistence failed: hosted turn outcome unknown: hosted turn not replayable: tool outcome unknown: Task: private task"
+        });
+        reply(
+            &mut socket,
+            "text/event-stream",
+            &format!("data: {end}\n\n"),
         )
-        .await?;
-    if disconnect == Disconnect::DifferentTurn {
-        socket.get_mut().write_all(concat!(
+        .await;
+        if disconnect == Disconnect::TerminalConflict {
+            let mut busy =
+                receipt_get(listener, &format!("/v1/sessions/{sid}/continuity"), grant).await?;
+            busy.get_mut()
+                .write_all(
+                    b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+        }
+    } else {
+        socket
+            .get_mut()
+            .write_all(
+                concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n",
+                    "X-Jcode-Turn-Result: v1\r\nContent-Length: 9999\r\n\r\n",
+                    "data: {\"type\":\"progress\",\"text\":\"partial\"}\n\n",
+                )
+                .as_bytes(),
+            )
+            .await?;
+        if disconnect == Disconnect::DifferentTurn {
+            socket.get_mut().write_all(concat!(
             "data: {\"type\":\"progress\",\"seq\":2,\"events\":[",
             "{\"kind\":\"interleaved\",\"content\":\"confirmed addition\",\"display_role\":\"user\"}]}\n\n"
         ).as_bytes()).await?;
+        }
+        drop(socket);
+        let path = format!("/v1/sessions/{sid}/turns/{}/result", turns[2]);
+        let mut lookup = receipt_get(listener, &path, grant).await?;
+        lookup
+            .get_mut()
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
     }
-    drop(socket);
-    let path = format!("/v1/sessions/{sid}/turns/{}/result", turns[2]);
-    let mut lookup = receipt_get(listener, &path, grant).await?;
-    lookup
-        .get_mut()
-        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .await?;
     if disconnect != Disconnect::Legacy {
         let mut check =
             receipt_get(listener, &format!("/v1/sessions/{sid}/continuity"), grant).await?;
-        let failed = if disconnect == Disconnect::DifferentTurn {
+        let failed = if matches!(
+            disconnect,
+            Disconnect::DifferentTurn | Disconnect::TerminalMismatch
+        ) {
             &turns[0]
         } else {
             &turns[2]
@@ -328,6 +364,30 @@ async fn tracked_desktop_disconnect(disconnect: Disconnect) -> Result<()> {
                 .await;
             } else if disconnect != Disconnect::BeforeHeaders {
                 missing_result(&listener, socket, &sid, grant, &turns, disconnect).await?;
+            } else {
+                // The POST was fully read but no headers came back. The client
+                // checks the original turn with a read-only GET, never a resend.
+                drop(socket);
+                let path = format!("/v1/sessions/{sid}/turns/{}/result", turns[2]);
+                let mut lookup = receipt_get(&listener, &path, grant).await?;
+                lookup
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await?;
+                drop(lookup);
+                let mut check =
+                    receipt_get(&listener, &format!("/v1/sessions/{sid}/continuity"), grant)
+                        .await?;
+                let body = json!({
+                    "tenant_id":"fixture", "session_id":sid, "provider":"openai",
+                    "state":"blocked", "reason":"unknown_outcome", "failed_turn_id":turns[0],
+                    "revision":turns[1], "committed":[
+                        {"turn_id":turns[1],"mobile":false,"prompt":"prompt 1","response":"same answer"}
+                    ]
+                });
+                reply(&mut check, "application/json", &body.to_string()).await;
             }
             // Otherwise the last POST is fully read, with no response headers.
         }
@@ -345,8 +405,14 @@ async fn tracked_desktop_disconnect(disconnect: Disconnect) -> Result<()> {
             .unwrap_err();
         if disconnect != Disconnect::BeforeHeaders {
             let message = format!("{error:#}");
-            if disconnect == Disconnect::UnknownOutcome {
+            assert!(!message.contains("private task"));
+            if matches!(
+                disconnect,
+                Disconnect::UnknownOutcome | Disconnect::TerminalConflict
+            ) {
                 assert_eq!(message, UNKNOWN_TOOL_OUTCOME);
+            } else if disconnect == Disconnect::TerminalMismatch {
+                assert_eq!(message, UNVERIFIED);
             } else {
                 assert!(
                     message.contains("no matching result was saved"),
@@ -393,7 +459,10 @@ async fn tracked_desktop_disconnect(disconnect: Disconnect) -> Result<()> {
             format!("message_hosted_{turn}_reply")
         );
     }
-    if disconnect == Disconnect::UnknownOutcome {
+    if matches!(
+        disconnect,
+        Disconnect::UnknownOutcome | Disconnect::TerminalConflict
+    ) {
         let code = unknown_turn_code(&sid).expect("local review code before reopening");
         assert!(unknown_turn_warning(&sid).unwrap().contains(&code));
     } else {

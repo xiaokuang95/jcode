@@ -7,6 +7,7 @@ use super::{
 };
 use crate::message::ConnectionPhase;
 use crate::network_retry::{NetworkRecoveryOutcome, NetworkRecoveryTracker};
+use crate::serverless_client::continuity::{RECEIPT_BUDGET, Recovery};
 use anyhow::{Context, Result, ensure};
 use jcode_provider_core::recovery::{CANCELLED, HOSTED_UNKNOWN};
 use jcode_serverless::gateway::PROGRESS_FROM_HEADER;
@@ -15,6 +16,11 @@ use reqwest::StatusCode;
 use std::time::Duration;
 
 const MAX_MISSES: u8 = 10;
+/// Transport failures mean this device cannot reach the gateway, not that the
+/// turn failed. The result is durable, so keep waiting far longer (about ten
+/// minutes of capped backoff) and wake early on local network changes.
+const MAX_TRANSPORT_MISSES: u32 = 60;
+const MAX_TRANSPORT_DELAY: Duration = Duration::from_secs(15);
 const POLL_DELAY: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const OFFLINE_RECHECK: Duration = Duration::from_secs(20);
@@ -278,6 +284,9 @@ fn lookup_error(error: anyhow::Error) -> anyhow::Error {
         {
             "access expired or was denied"
         }
+        Some(e) if e.status().is_none() => {
+            "this device could not reach the gateway. Check your network connection"
+        }
         Some(_) => "the gateway could not return the result",
         None => "the reply could not be verified",
     };
@@ -285,6 +294,41 @@ fn lookup_error(error: anyhow::Error) -> anyhow::Error {
 }
 
 impl Submission<'_> {
+    /// The failure frame is a hint, never evidence. A receipt can arrive
+    /// after the submission grant expired or while the gateway finishes its
+    /// checkpoint. Only repeat the GET, never the turn or the tool call.
+    pub(super) async fn confirm_terminal_loss(&self) -> Result<()> {
+        let Some(input) = self.native.and_then(|n| n.local_input) else {
+            return Ok(());
+        };
+        let check = async {
+            let grant = self.lookup_grant().await?;
+            let read = || {
+                input.confirm_tool_loss(
+                    self.gateway_url,
+                    &grant,
+                    self.turn_id,
+                    &self.request.provider,
+                )
+            };
+            match read().await {
+                Err(error) if Recovery::transient(&error) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    read().await
+                }
+                result => result,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = self.cancel.stopped() => anyhow::bail!(CANCELLED),
+            result = tokio::time::timeout(RECEIPT_BUDGET, check) => match result {
+                Ok(Ok(())) => anyhow::bail!(super::UNKNOWN_TOOL_OUTCOME),
+                _ => anyhow::bail!(super::UNVERIFIED),
+            }
+        }
+    }
+
     pub(super) fn worker_repair(&self) -> Option<WorkerRepair<'_>> {
         let native = self.native?;
         let worker = native.execution.pending_worker(
@@ -389,6 +433,8 @@ impl Submission<'_> {
         );
         let mut last_seq = None;
         let mut misses = 0;
+        let mut transport_misses: u32 = 0;
+        let mut changes = crate::network_retry::NetworkChanges::new();
         let mut connected = false;
         let mut retry_worker_at = tokio::time::Instant::now();
         loop {
@@ -452,11 +498,33 @@ impl Submission<'_> {
                         retry_worker_at = tokio::time::Instant::now() + delay;
                     }
                     misses = 0;
+                    transport_misses = 0;
                 }
                 Err(error) if retryable_get(&error) => {
                     connected = false;
-                    if lookup_transport_failure(&error) && wait_if_offline(progress).await {
-                        misses = 0;
+                    if lookup_transport_failure(&error) {
+                        if wait_if_offline(progress).await {
+                            misses = 0;
+                            transport_misses = 0;
+                            continue;
+                        }
+                        // Probes look online but the gateway is unreachable:
+                        // a flaky or captive network. Wait for a network change
+                        // or a capped backoff rather than spending the budget.
+                        transport_misses += 1;
+                        if transport_misses >= MAX_TRANSPORT_MISSES {
+                            return Err(error);
+                        }
+                        notify(
+                            progress,
+                            ConnectionPhase::Connecting,
+                            "Network unreachable. Waiting to check the original turn",
+                        )
+                        .await;
+                        let delay = POLL_DELAY
+                            .saturating_mul(transport_misses.min(8))
+                            .min(MAX_TRANSPORT_DELAY);
+                        changes.wait(delay).await;
                         continue;
                     }
                     misses += 1;

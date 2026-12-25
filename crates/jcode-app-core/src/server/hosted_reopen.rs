@@ -5,8 +5,8 @@ use super::*;
 use crate::protocol::Request;
 use crate::serverless_client::HOSTED_BUSY;
 use crate::serverless_client::continuity::{
-    Check, Outcome, Recovery, RecoverySlot, StoppedSubmission, UNKNOWN_TOOL_OUTCOME, UNVERIFIED,
-    Warning,
+    Check, Outcome, RECEIPT_BUDGET, Recovery, RecoverySlot, StoppedSubmission,
+    UNKNOWN_TOOL_OUTCOME, UNVERIFIED, Warning,
     notice::{CHECKING, IDLE, VERIFY, describe},
 };
 use anyhow::Context;
@@ -63,7 +63,7 @@ impl IdleWindow {
         Ok(Self {
             runtime,
             latest,
-            deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+            deadline: tokio::time::Instant::now() + RECEIPT_BUDGET,
         })
     }
 
@@ -76,7 +76,8 @@ impl IdleWindow {
         if self.runtime.snapshot() != (self.latest, None) {
             return Err(UNVERIFIED);
         }
-        let owner = tokio::time::timeout_at(self.deadline, agent.lock())
+        let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let owner = tokio::time::timeout_at(self.deadline.min(lock_deadline), agent.lock())
             .await
             .map_err(|_| HOSTED_BUSY)?;
         if tokio::time::Instant::now() >= self.deadline {
@@ -93,6 +94,33 @@ impl IdleWindow {
             return Err(UNVERIFIED);
         }
         Ok(owner)
+    }
+
+    // A slow reopen can still be publishing its GET when the user acts on a
+    // previously witnessed outcome. Wait only for our own reader, never for
+    // another window's reservation. The observer needs the agent to finish.
+    async fn reader(
+        &self,
+        sessions: &SessionAgents,
+        session: &str,
+        agent: &Mutex<Agent>,
+    ) -> Result<ReaderLease, &'static str> {
+        let watch = {
+            let owner = self.owner(sessions, session, agent).await?;
+            match receipt_reader(&owner, session) {
+                Err(HOSTED_BUSY) => owner.hosted_watch.upgrade(),
+                other => return other,
+            }
+        };
+        if let Some(watch) = watch {
+            let _idle = tokio::time::timeout_at(self.deadline, watch.lock())
+                .await
+                .map_err(|_| HOSTED_BUSY)?;
+        }
+        // The observer may have retired its reader or changed the cursor.
+        // Revalidate ownership and obtain a fresh view, not its stale result.
+        let owner = self.owner(sessions, session, agent).await?;
+        receipt_reader(&owner, session)
     }
 }
 
@@ -142,10 +170,7 @@ impl PendingCheck {
         }
         let stopped = stopped.take();
         let idle = IdleWindow::capture(sessions, session)?;
-        let reader = {
-            let owner = idle.owner(sessions, session, agent).await?;
-            receipt_reader(&owner, session)?
-        };
+        let reader = idle.reader(sessions, session, agent).await?;
         let recovery = reader.as_ref().ok_or(UNVERIFIED)?;
         let check =
             tokio::time::timeout_at(idle.deadline, recovery.confirm_pending(requested, stopped))
@@ -189,6 +214,7 @@ impl PendingCheck {
 
 pub(in crate::server) async fn acknowledge_hosted_turn(
     agent: &Arc<Mutex<Agent>>,
+    sessions: &SessionAgents,
     session: &str,
     args: &[String],
 ) -> Result<(serde_json::Value, String)> {
@@ -201,14 +227,21 @@ pub(in crate::server) async fn acknowledge_hosted_turn(
             && crate::serverless_client::unknown_turn_code(session).as_ref() == Some(code),
         DENIED
     );
-    let mut reader = idle_recovery(agent, session).map_err(|_| anyhow::anyhow!(DENIED))?;
+    let idle = IdleWindow::capture(sessions, session).map_err(|_| anyhow::anyhow!(DENIED))?;
+    let mut reader = idle
+        .reader(sessions, session, agent)
+        .await
+        .map_err(|_| anyhow::anyhow!(DENIED))?;
     let recovery = reader.as_mut().context(DENIED)?;
-    let check = tokio::time::timeout(Duration::from_secs(8), recovery.check())
+    let check = tokio::time::timeout_at(idle.deadline, recovery.check())
         .await
         .ok()
         .and_then(Result::ok)
         .ok_or_else(|| anyhow::anyhow!(DENIED))?;
-    let owner = agent.try_lock().map_err(|_| anyhow::anyhow!(DENIED))?;
+    let owner = idle
+        .owner(sessions, session, agent)
+        .await
+        .map_err(|_| anyhow::anyhow!(DENIED))?;
     let _lease = owner.claim_runtime_mutation()?;
     anyhow::ensure!(owner.provider_handle().name() == "serverless", DENIED);
     super::super::run_blocking_io(|| {
