@@ -46,15 +46,9 @@ jobs:
           - os: macos-latest
             target: x86_64-apple-darwin
             archive: jcode-macos-x86_64.tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            archive: jcode-macos-aarch64.tar.gz
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: jcode-linux-x86_64.tar.gz
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            archive: jcode-linux-aarch64.tar.gz
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             archive: jcode-windows-x86_64.zip
@@ -141,15 +135,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@v7
         with:
-          pattern: effort-*
+          pattern: effort-x86_64-*
           merge-multiple: true
           path: dist
-      - name: Require all five single-file archives and generate checksums
+      - name: Require all three x64 single-file archives and generate checksums
         working-directory: dist
         shell: bash
         run: |
           set -euo pipefail
-          archives=(jcode-{linux,macos}-{aarch64,x86_64}.tar.gz)
+          archives=(jcode-{linux,macos}-x86_64.tar.gz)
           for archive in "${archives[@]}"; do
             test "$(tar -tzf "$archive")" = jcode
           done
@@ -167,5 +161,5 @@ jobs:
           test "$current" = "$COMMIT"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
             --title "Jcode reasoning effort fork: $GITHUB_REF_NAME" \
-            --notes "Unofficial fork build. [Installation and verification]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/effort-release.md)" \
-            jcode-{linux,macos}-{aarch64,x86_64}.tar.gz jcode-windows-x86_64.zip SHA256SUMS
+            --notes "Unofficial x64 builds for macOS, Linux and Windows. [Installation and verification]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/effort-release.md)" \
+            jcode-{linux,macos}-x86_64.tar.gz jcode-windows-x86_64.zip SHA256SUMS

@@ -10,12 +10,11 @@ case $(uname -s) in
   *) die 'Expected macOS or Linux' ;;
 esac
 case $(uname -m) in
-  arm64|aarch64) arch=aarch64 ;;
-  x86_64|amd64)  arch=x86_64 ;;
-  *) die 'Expected arm64 or x86_64' ;;
+  x86_64|amd64) ;;
+  *) die 'This fork only publishes x64 (x86_64) binaries' ;;
 esac
 
-asset="jcode-$os-$arch.tar.gz"
+asset="jcode-$os-x86_64.tar.gz"
 releases=https://github.com/xiaokuang95/jcode/releases
 base=$releases/latest/download
 pin=${JCODE_EFFORT_TAG:-}
