@@ -43,10 +43,10 @@ jobs:
       matrix:
         include:
           # Cross-compile on Apple Silicon like the upstream release job.
-          - os: macos-15
+          - os: macos-latest
             target: x86_64-apple-darwin
             archive: jcode-macos-x86_64.tar.gz
-          - os: macos-15
+          - os: macos-latest
             target: aarch64-apple-darwin
             archive: jcode-macos-aarch64.tar.gz
           - os: ubuntu-24.04
@@ -82,7 +82,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libasound2-dev
-      - name: Build jcode with default features
+      - name: Set up Rust and verify the source revision
         shell: bash
         env:
           COMMIT: ${{ needs.verify.outputs.commit }}
@@ -91,11 +91,15 @@ jobs:
           test "$(git rev-parse HEAD)" = "$COMMIT"
           rustup toolchain install stable --profile minimal --component rust-src --target "$TARGET" --no-self-update
           # Cargo's release profile is independent of the upstream auto-update flag.
-          unset JCODE_RELEASE_BUILD
-          short=$(git rev-parse --short=7 HEAD)
-          export JCODE_BUILD_GIT_HASH="$short" JCODE_BUILD_GIT_TAG="$GITHUB_REF_NAME"
-          cargo build --release --locked -p jcode --bin jcode --target "$TARGET"
-          git diff --exit-code -- Cargo.lock
+          test -z "${JCODE_RELEASE_BUILD+x}"
+          echo "JCODE_BUILD_GIT_HASH=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+          echo "JCODE_BUILD_GIT_TAG=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+      # Use the runner's native shell (pwsh on Windows). Git Bash puts its
+      # Unix link.exe ahead of MSVC's linker for both host and target builds.
+      - name: Build jcode with default features
+        run: cargo build --release --locked -p jcode --bin jcode --target ${{ matrix.target }}
+      - name: Require an unchanged lockfile
+        run: git diff --exit-code -- Cargo.lock
       - name: Check binary identity and source-build update policy
         shell: bash
         env:

@@ -15,7 +15,7 @@ jcode --no-update version --json
 
 - 如果 `~/.local/bin` 尚未加入 PATH，请将上面的 `export` 加到 `~/.zshrc` 或 `~/.bashrc`。安装器不会修改你的 shell 配置，不需要 `sudo`。
 - 安装器保留 `stable` 和旧的版本目录，不覆盖同名普通文件。设置 `JCODE_SKIP_SERVER_RELOAD=1` 可推迟重载，之后执行 `jcode --no-update server reload --json`。已打开的终端客户端可退出后重新打开以刷新界面。
-- 更新时重新执行安装脚本即可。固定到某次发布：`JCODE_EFFORT_TAG=effort-v1.11.8.1 bash install_effort.sh`（换成所需标签）。`-dev` 是刻意保留的分支版本标记，`git_tag` 和 `git_hash` 标识具体构建。不要用上游更新命令安装这个分支。
+- 更新时重新执行安装脚本即可。固定到某次发布：`JCODE_EFFORT_TAG=effort-v1.11.8.2 bash install_effort.sh`（换成所需标签）。`-dev` 是刻意保留的分支版本标记，`git_tag` 和 `git_hash` 标识具体构建。不要用上游更新命令安装这个分支。
 
 ## 手动下载
 
