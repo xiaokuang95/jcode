@@ -3293,6 +3293,51 @@ fn named_profile_can_disable_reasoning_model_name_heuristics() {
 }
 
 #[test]
+fn gateway_efforts_reach_non_gpt_chat_requests() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for model in [
+        "x/grok-4.6",
+        "google/gemini-next",
+        "vendor/claude-opus-4-8",
+        "next/unknown-v42",
+    ] {
+        let (base_url, request_rx) = spawn_single_response_chat_server();
+        let profile = jcode_base::config::NamedProviderConfig {
+            base_url,
+            api_key: Some("test".into()),
+            default_model: Some(model.into()),
+            disable_reasoning_heuristics: true,
+            models: vec![jcode_base::config::NamedProviderModelConfig {
+                id: model.into(),
+                reasoning: Some(true),
+                reasoning_effort: Some("low".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let provider =
+            OpenRouterProvider::new_named_openai_compatible("gateway", &profile).unwrap();
+        provider.set_reasoning_effort("high").unwrap();
+        rt.block_on(async {
+            let mut stream = provider
+                .complete(&[Message::user("hello")], &[], "", None)
+                .await
+                .unwrap();
+            while let Some(event) = stream.next().await {
+                event.unwrap();
+            }
+        });
+        let request = request_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["model"], model);
+        assert_eq!(body["reasoning_effort"], "high", "{model}");
+    }
+}
+
+#[test]
 fn named_profile_model_reasoning_overrides_capability_and_default_effort() {
     let _lock = ENV_LOCK.lock();
     let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");

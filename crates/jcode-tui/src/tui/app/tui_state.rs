@@ -78,6 +78,71 @@ fn remote_oauth_account_label<'a>(
         .or_else(|| route_api_method.and_then(jcode_provider_core::oauth_account_label))
 }
 
+/// The local daemon uses the selected named profile, not the upstream model
+/// family, to decide which `reasoning_effort` values it accepts. `Some([])`
+/// means disabled and must not fall through to name-based inference.
+fn configured_gateway_efforts(
+    provider: &str,
+    api_method: Option<&str>,
+    model: &str,
+) -> Option<Vec<&'static str>> {
+    use crate::provider::ModelRouteApiMethod as Method;
+    use jcode_provider_core::{DEEPSEEK_SELECTABLE_EFFORTS, OPENAI_SELECTABLE_EFFORTS};
+
+    // Never apply a local profile to a different host with the same label.
+    if crate::tui::is_ssh_remote() {
+        return None;
+    }
+    let method = Method::parse(api_method.unwrap_or(provider));
+    let id = match &method {
+        Method::OpenAiCompatible { profile_id } => profile_id.as_deref().unwrap_or(provider),
+        // Before the catalog arrives the daemon only reports the profile name.
+        Method::Current | Method::RemoteCatalog => provider,
+        _ if api_method.is_none() => provider,
+        _ => return None,
+    };
+    let profiles = &crate::config::config().providers;
+    let profile = profiles.get(id).or_else(|| {
+        profiles
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(id))
+            .map(|(_, p)| p)
+    })?;
+    // Only strip Jcode's own route qualifier. Two gateways in the same
+    // profile may serve the same bare model with different capabilities.
+    let model = model.trim();
+    let model = model
+        .split_once(':')
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(id))
+        .map_or(model, |(_, model)| model);
+    let enabled = profile
+        .models
+        .iter()
+        .rev()
+        .find(|m| {
+            m.id.trim().eq_ignore_ascii_case(model)
+                && (m.reasoning.is_some() || m.reasoning_effort.is_some())
+        })
+        .and_then(|m| m.reasoning);
+    if enabled.or(profile.supports_reasoning_effort) == Some(false) {
+        return Some(Vec::new());
+    }
+    // Match OpenRouterProvider::available_efforts: the profile-wide opt-in
+    // and DeepSeek endpoints use the narrower DeepSeek vocabulary.
+    if profile.supports_reasoning_effort == Some(true)
+        || (profile.supports_reasoning_effort.is_none()
+            && (id.eq_ignore_ascii_case("deepseek")
+                || (!profile.disable_reasoning_heuristics
+                    && model.to_ascii_lowercase().contains("deepseek"))))
+    {
+        return Some(DEEPSEEK_SELECTABLE_EFFORTS.to_vec());
+    }
+    if enabled == Some(true) || id.eq_ignore_ascii_case("zai") {
+        return Some(OPENAI_SELECTABLE_EFFORTS.to_vec());
+    }
+    profile.disable_reasoning_heuristics.then(Vec::new)
+}
+
 impl App {
     fn sanitize_remote_model_hint(model: Option<String>) -> Option<String> {
         model
@@ -141,6 +206,13 @@ impl App {
     /// back to static inference during the pre-catalog bootstrap window.
     pub(super) fn remote_available_efforts(&self) -> Vec<&'static str> {
         let (provider_name, provider_model) = self.remote_effort_identity();
+        let api_method = self
+            .remote_selected_route_api_method(provider_name.as_deref(), provider_model.as_deref());
+        if let (Some(provider), Some(model)) = (provider_name.as_deref(), provider_model.as_deref())
+            && let Some(levels) = configured_gateway_efforts(provider, api_method, model)
+        {
+            return levels;
+        }
         if provider_name
             .as_deref()
             .is_some_and(|p| p.to_ascii_lowercase().contains("antigravity"))
@@ -183,9 +255,7 @@ impl App {
         // prefixed model (for example `gyz/gpt-6.3-astra`) is GPT-family.
         // Use the selected route's transport, which does identify the runtime
         // (`openai-compatible:<profile>`), before falling back to the label.
-        if let Some(api_method) = self
-            .remote_selected_route_api_method(provider_name.as_deref(), provider_model.as_deref())
-        {
+        if let Some(api_method) = api_method {
             let efforts = inferred_reasoning_efforts(Some(api_method), provider_model.as_deref());
             if !efforts.is_empty() {
                 return efforts;

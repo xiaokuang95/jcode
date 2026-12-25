@@ -387,6 +387,19 @@ fn antigravity_remote_effort_helpers_and_event_sync_sibling_model() {
 #[test]
 fn remote_efforts_follow_selected_compatible_route_for_prefixed_models() {
     with_ssh_remote_test_home(|| {
+        // A local profile with the same name cannot disable the remote model.
+        let home = std::path::PathBuf::from(jcode_env::var_os("JCODE_HOME").unwrap());
+        std::fs::write(
+            home.join("config.toml"),
+            r#"
+[providers.magpie]
+type = "openai-compatible"
+base_url = "https://local.example.test/v1"
+models = [{ id = "gyz/gpt-6.3-astra", reasoning = false }]
+"#,
+        )
+        .unwrap();
+        crate::config::invalidate_config_cache();
         let mut app = App::new_for_remote(None);
         app.remote_provider_name = Some("magpie".to_string());
         app.remote_provider_model = Some("gyz/gpt-6.3-astra".to_string());

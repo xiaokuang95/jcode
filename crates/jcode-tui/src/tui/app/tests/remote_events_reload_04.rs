@@ -1255,6 +1255,105 @@ fn test_remote_header_keeps_known_model_during_brief_loading_session_phase() {
 }
 
 #[test]
+fn gateway_efforts_follow_model_config_across_switches() {
+    with_temp_jcode_home(|| {
+        let home = std::path::PathBuf::from(jcode_env::var_os("JCODE_HOME").unwrap());
+        std::fs::write(
+            home.join("config.toml"),
+            r#"
+[providers.gateway]
+type = "openai-compatible"
+base_url = "https://gateway.example.test/v1"
+models = [
+    { id = "x/grok-4.6", reasoning = true },
+    { id = "other/grok-4.6", reasoning = false },
+    { id = "google/gemini-next", reasoning = true },
+    { id = "vendor/claude-opus-4-8", reasoning = true },
+    { id = "next/unknown-v42", reasoning = true },
+    { id = "vendor/gpt-5.5", reasoning = false },
+    { id = "vendor/deepseek-v4", reasoning = true },
+]
+[providers.strict]
+type = "openai-compatible"
+base_url = "https://strict.example.test/v1"
+disable_reasoning_heuristics = true
+models = [{ id = "allowed", reasoning = true }]
+[providers.optout]
+type = "openai-compatible"
+base_url = "https://optout.example.test/v1"
+supports_reasoning_effort = false
+models = [{ id = "allowed", reasoning = true }]
+[providers.optin]
+type = "openai-compatible"
+base_url = "https://optin.example.test/v1"
+supports_reasoning_effort = true
+models = [{ id = "denied", reasoning = false }]
+"#,
+        )
+        .unwrap();
+        crate::config::invalidate_config_cache();
+        let mut app = App::new_for_remote(None);
+        app.remote_provider_name = Some("gateway".into());
+        for model in [
+            "x/grok-4.6",
+            "google/gemini-next",
+            "vendor/claude-opus-4-8",
+            "gateway:next/unknown-v42",
+            "vendor/gpt-5.5-codex",
+        ] {
+            app.remote_provider_model = Some(model.into());
+            assert_eq!(
+                app.remote_available_efforts(),
+                jcode_provider_core::OPENAI_SELECTABLE_EFFORTS,
+                "{model}"
+            );
+        }
+        for model in ["other/grok-4.6", "vendor/gpt-5.5", "other/unknown-v42"] {
+            app.remote_provider_model = Some(model.into());
+            assert!(app.remote_available_efforts().is_empty(), "{model}");
+        }
+        app.remote_provider_model = Some("vendor/deepseek-v4".into());
+        assert_eq!(
+            app.remote_available_efforts(),
+            jcode_provider_core::DEEPSEEK_SELECTABLE_EFFORTS
+        );
+
+        // The selected route, not the arbitrary display label, owns the model.
+        app.remote_provider_model = Some("x/grok-4.6".into());
+        app.remote_provider_name = Some("display label".into());
+        app.remote_model_options = vec![crate::provider::ModelRoute {
+            model: "x/grok-4.6".into(),
+            provider: "display label".into(),
+            api_method: "openai-compatible:gateway".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
+            usage: None,
+        }];
+        assert!(app.remote_available_efforts().contains(&"xhigh"));
+        app.remote_model_options[0].api_method = "openai-compatible:strict".into();
+        assert!(app.remote_available_efforts().is_empty());
+        app.remote_provider_name = Some("openai-compatible:strict".into());
+        app.remote_provider_model = Some("gpt-5.5".into());
+        assert!(app.remote_available_efforts().is_empty());
+        app.remote_provider_model = Some("allowed".into());
+        assert!(app.remote_available_efforts().contains(&"max"));
+        app.remote_provider_name = Some("optout".into());
+        assert!(app.remote_available_efforts().contains(&"xhigh"));
+        app.remote_provider_model = Some("deepseek-v4".into());
+        assert!(app.remote_available_efforts().is_empty());
+        app.remote_provider_model = Some("plain-model".into());
+        app.remote_provider_name = Some("optin".into());
+        assert_eq!(
+            app.remote_available_efforts(),
+            jcode_provider_core::DEEPSEEK_SELECTABLE_EFFORTS
+        );
+        app.remote_provider_model = Some("denied".into());
+        assert!(app.remote_available_efforts().is_empty());
+    });
+}
+
+#[test]
 fn test_remote_effort_identity_falls_back_to_session_model_before_history() {
     // Before the server History payload lands, remote_provider_name/model are
     // None, but the session stub already knows the model. Effort cycling must
